@@ -14,7 +14,7 @@
 This module intentionally implements only the functionality used by
 bitcoinutils: deriving private keys from a mnemonic or an extended private key
 and returning them as :class:`bitcoinutils.keys.PrivateKey` objects or as
-extended keys.
+extended keys, and deriving public keys from an extended public key.
 """
 
 from __future__ import annotations
@@ -28,8 +28,9 @@ from typing import Optional, Union
 from base58check import b58decode, b58encode  # type: ignore
 
 from bitcoinutils.bip39_english import ENGLISH_WORDS
-from bitcoinutils.keys import PrivateKey
+from bitcoinutils.keys import PrivateKey, PublicKey
 from bitcoinutils.ripemd160 import ripemd160
+from bitcoinutils.schnorr import G, point_add, point_mul
 from bitcoinutils.setup import get_network
 from bitcoinutils.utils import h_to_b
 
@@ -287,6 +288,96 @@ def _derive_path(
             private_key, chain_code, index
         )
     return private_key, chain_code
+
+
+def _parse_xpublic_key(xpublic_key: str) -> tuple[bytes, bytes]:
+    """Return ``(payload, public_key)`` from an xpub/tpub string."""
+
+    payload = _decode_base58check(xpublic_key)
+    if len(payload) != _EXTENDED_KEY_PAYLOAD_LENGTH:
+        raise ValueError("Invalid extended public key length")
+    if payload[:4] not in (_XPUB_VERSION, _TPUB_VERSION):
+        raise ValueError("Unsupported extended public key version")
+
+    # like Bitcoin Core, a master key (depth 0) must have a zero parent
+    # fingerprint and a zero child number (BIP-32 test vector 5)
+    if payload[4] == 0 and (
+        payload[5:9] != b"\x00" * 4 or payload[9:13] != b"\x00" * 4
+    ):
+        raise ValueError("Invalid extended public key: depth 0 must be a master key")
+
+    public_key = payload[45:78]
+    if public_key[0] not in (2, 3):
+        raise ValueError("Invalid extended public key: not a compressed public key")
+    try:
+        PublicKey(public_key.hex())
+    except Exception:
+        raise ValueError("Invalid extended public key: not a point on the curve")
+    return payload, public_key
+
+
+def _derive_child_public_key(
+    parent_public_key: bytes, parent_chain_code: bytes, index: int
+) -> tuple[bytes, bytes]:
+    """Derive one non-hardened BIP-32 public child key (CKDpub)."""
+
+    if index >= _HARDENED_OFFSET:
+        raise ValueError("A hardened child needs the extended private key")
+
+    digest = hmac.new(
+        parent_chain_code, parent_public_key + index.to_bytes(4, "big"), hashlib.sha512
+    ).digest()
+    left = int.from_bytes(digest[:32], "big")
+    if left >= _SECP256K1_ORDER:
+        raise ValueError("Invalid child public key")
+
+    point = PublicKey(parent_public_key.hex()).to_bytes()
+    parent = (int.from_bytes(point[:32], "big"), int.from_bytes(point[32:], "big"))
+    child = point_add(point_mul(G, left), parent)
+    if child is None:
+        raise ValueError("Invalid child public key")
+
+    prefix = b"\x03" if child[1] % 2 else b"\x02"
+    return prefix + child[0].to_bytes(32, "big"), digest[32:]
+
+
+def derive_xpublic_key(xpublic_key: str, path: str) -> str:
+    """Derive a child extended public key from an xpub or tpub.
+
+    ``path`` starts at the given key, so ``m/0/5`` is child 5 of its child 0.
+    Only non-hardened steps can be derived without the private key.
+    """
+
+    payload, public_key = _parse_xpublic_key(xpublic_key)
+    version, depth = payload[:4], payload[4]
+    parent_fingerprint, child_number = payload[5:9], payload[9:13]
+    chain_code = payload[13:45]
+
+    for index in _parse_path(path):
+        if depth == 255:
+            raise ValueError("An extended key has a depth of at most 255")
+        parent_fingerprint = ripemd160(hashlib.sha256(public_key).digest())[:4]
+        public_key, chain_code = _derive_child_public_key(
+            public_key, chain_code, index
+        )
+        depth += 1
+        child_number = index.to_bytes(4, "big")
+
+    return _encode_base58check(
+        version
+        + bytes([depth])
+        + parent_fingerprint
+        + child_number
+        + chain_code
+        + public_key
+    )
+
+
+def derive_public_key(xpublic_key: str, path: str) -> PublicKey:
+    """Derive a child public key from an xpub or tpub, see ``derive_xpublic_key``."""
+
+    payload = _decode_base58check(derive_xpublic_key(xpublic_key, path))
+    return PublicKey(payload[45:78].hex())
 
 
 class HDWallet:

@@ -4,7 +4,7 @@ HD Wallets
 ``bitcoinutils.hdwallet.HDWallet`` implements the small BIP-32/BIP-39 subset
 used by the examples: derive private keys from a mnemonic, a seed or an extended
 private key and return them as ``PrivateKey`` objects or as extended keys. It can
-also create new mnemonics.
+also create new mnemonics, and derive public keys from an extended public key.
 
 From a Mnemonic
 ---------------
@@ -100,6 +100,26 @@ child it gives the private key of the account.
 A wallet that was created from an extended private key keeps its network (``xprv``
 or ``tprv``). Otherwise the network that was selected with ``setup`` when the wallet
 was created is used.
+
+From an Extended Public Key
+---------------------------
+
+A watch-only wallet has only the extended public key. It can still derive the
+non-hardened children, for example the receiving addresses of an account. The
+path starts at the given key, so ``m/0/5`` is child 5 of its child 0.
+
+.. code-block:: python
+
+   from bitcoinutils.hdwallet import derive_public_key, derive_xpublic_key
+
+   account_xpub = wallet.get_xpublic_key()
+   public_key = derive_public_key(account_xpub, "m/0/0")
+   print(public_key.get_segwit_address().to_string())
+
+   print(derive_xpublic_key(account_xpub, "m/0"))  # tpub... of the child
+
+A hardened child can't be derived this way, so a path like ``m/0'`` raises a
+``ValueError``.
 
 Paths
 -----
